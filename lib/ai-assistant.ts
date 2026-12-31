@@ -194,23 +194,18 @@ ${teacherSign}`;
   }
 }
 
-/**
- * 3. Gọi Gemini API nếu có API Key, với timeout và tự động fallback về Offline Smart Rule
- */
-export async function generateWithGeminiOrFallback(
+const GEMINI_CLIENT_WATERFALL = [
+  { model: "gemini-3.8-flash", timeoutMs: 15000 },
+  { model: "gemini-3.6-flash", timeoutMs: 12000 },
+  { model: "gemini-3.5-flash-lite", timeoutMs: 8000 },
+];
+
+export function buildSandwichFeedbackPrompt(
   student: StudentDataForAI,
   context: ContextDataForAI,
-  tone: "encouraging" | "academic" | "short",
-  apiKey?: string
-): Promise<{ text: string; source: "gemini" | "smart-rule" }> {
-  if (!apiKey || !apiKey.trim()) {
-    return {
-      text: generateSandwichFeedback(student, context, tone),
-      source: "smart-rule",
-    };
-  }
-
-  const prompt = `Bạn là chuyên gia sư phạm Việt Nam. Hãy viết một lời nhận xét học bạ / sổ liên lạc điện tử cho học sinh sau đây:
+  tone: "encouraging" | "academic" | "short"
+): string {
+  return `Bạn là chuyên gia sư phạm Việt Nam. Hãy viết một lời nhận xét học bạ / sổ liên lạc điện tử cho học sinh sau đây:
 Họ và tên: ${student.name} (${student.gender})
 Môn học: ${context.subject}, Lớp ${context.className}, ${context.schoolName}
 Học kỳ: ${context.semester}, Năm học: ${context.schoolYear}
@@ -224,44 +219,131 @@ Yêu cầu phong cách: ${tone === "encouraging" ? "Tích cực, truyền cảm 
 2. Nhắc nhở khéo léo điểm cần khắc phục nếu có (chuyên cần, điểm còn thấp).
 3. Động viên, khích lệ và định hướng hành động.
 Độ dài khoảng 3-4 câu, xưng hô Thầy/Cô và Em. Không dùng các ký hiệu markdown dư thừa.`;
+}
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000); // 8s timeout
+/**
+ * 3. Gọi Gemini API qua server route /api/ai/feedback (ưu tiên) với cascade 3 tầng GA,
+ * fallback an toàn về header x-goog-api-key (không lộ ?key= trên URL) hoặc Offline Smart Rule.
+ */
+export async function generateWithGeminiOrFallback(
+  student: StudentDataForAI,
+  context: ContextDataForAI,
+  tone: "encouraging" | "academic" | "short",
+  apiKey?: string
+): Promise<{ text: string; source: "gemini" | "smart-rule"; model?: string }> {
+  const trimmedKey = apiKey?.trim() || "";
+  if (!trimmedKey) {
+    return {
+      text: generateSandwichFeedback(student, context, tone),
+      source: "smart-rule",
+    };
+  }
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey.trim()}`,
-      {
+  // Ưu tiên gọi qua Route Handler phía server để bảo mật và tận dụng cấu hình tập trung
+  if (typeof window !== "undefined") {
+    try {
+      const apiRes = await fetch("/api/ai/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 300,
-          },
-        }),
-        signal: controller.signal,
+        body: JSON.stringify({ student, context, tone, apiKey: trimmedKey }),
+      });
+
+      if (apiRes.ok) {
+        const data = (await apiRes.json()) as { text?: string; model?: string };
+        if (data?.text && typeof data.text === "string") {
+          return {
+            text: data.text.trim(),
+            source: "gemini",
+            model: data.model,
+          };
+        }
+      } else if (apiRes.status === 400 || apiRes.status === 401 || apiRes.status === 403) {
+        throw new Error(`API error: ${apiRes.status}`);
+      } else if (apiRes.status !== 404) {
+        console.warn("Server /api/ai/feedback returned", apiRes.status, "falling back to smart rules");
+        return {
+          text: generateSandwichFeedback(student, context, tone),
+          source: "smart-rule",
+        };
       }
-    );
-
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      throw new Error(`API error: ${response.status}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/API error: 40[013]/.test(msg)) {
+        console.warn("Gemini key invalid/forbidden, falling back to smart rules:", msg);
+        return {
+          text: generateSandwichFeedback(student, context, tone),
+          source: "smart-rule",
+        };
+      }
+      console.warn("Server route unavailable, trying direct Gemini header call:", err);
     }
+  }
 
-    const data = await response.json();
-    const generatedText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const prompt = buildSandwichFeedbackPrompt(student, context, tone);
 
-    if (generatedText && typeof generatedText === "string") {
-      return {
-        text: generatedText.trim(),
-        source: "gemini",
+  for (const candidate of GEMINI_CLIENT_WATERFALL) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), candidate.timeoutMs);
+    try {
+      const generationConfig: Record<string, unknown> = {
+        maxOutputTokens: 512,
       };
+      if (!candidate.model.startsWith("gemini-3")) {
+        generationConfig.temperature = 0.7;
+      }
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          candidate.model
+        )}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": trimmedKey,
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig,
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      if (!response.ok) {
+        if (response.status === 400 || response.status === 401 || response.status === 403) {
+          console.warn(`Gemini fatal HTTP ${response.status}, falling back to smart rules.`);
+          break;
+        }
+        console.warn(`Gemini model ${candidate.model} HTTP ${response.status}, trying next...`);
+        continue;
+      }
+
+      const data = (await response.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{ text?: string; thought?: boolean }>;
+          };
+        }>;
+      };
+      const generatedText = (data?.candidates?.[0]?.content?.parts || [])
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+
+      if (generatedText) {
+        return {
+          text: generatedText,
+          source: "gemini",
+          model: candidate.model,
+        };
+      }
+    } catch (error) {
+      console.warn(`Gemini model ${candidate.model} failed or timed out, trying next...`, error);
+    } finally {
+      clearTimeout(timeoutId);
     }
-  } catch (error) {
-    console.warn("Gemini call failed or timed out, falling back to smart rules:", error);
   }
 
   // Fallback an toàn về rule offline
