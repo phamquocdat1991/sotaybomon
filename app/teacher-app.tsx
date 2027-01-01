@@ -6,9 +6,20 @@ import {
   generateSandwichFeedback, generateZaloMessage, generateWithGeminiOrFallback,
   type ZaloScenario
 } from "@/lib/ai-assistant";
-import {
-  LuckyWheelModal, ClassroomTimerModal, HonorBoardModal
-} from "@/components/interactive/classroom-tools";
+import dynamic from "next/dynamic";
+
+const LuckyWheelModal = dynamic(
+  () => import("@/components/interactive/classroom-tools").then((m) => m.LuckyWheelModal),
+  { ssr: false },
+);
+const ClassroomTimerModal = dynamic(
+  () => import("@/components/interactive/classroom-tools").then((m) => m.ClassroomTimerModal),
+  { ssr: false },
+);
+const HonorBoardModal = dynamic(
+  () => import("@/components/interactive/classroom-tools").then((m) => m.HonorBoardModal),
+  { ssr: false },
+);
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, BarChart3, BookOpenCheck, Bot, CalendarDays, Check, ChevronLeft,
@@ -491,32 +502,38 @@ function LessonPage({ data, setData, classroom, students }: { data: AppData; set
     <Dialog open={!!noteDraft} onOpenChange={(open) => !open && setNoteDraft(null)}><DialogContent><DialogHeader><DialogTitle className="dialog-title"><Pencil /> Nhận xét trong tiết học</DialogTitle><DialogDescription>{data.students.find((item) => item.id === noteDraft?.studentId)?.name} · {classroom.name}</DialogDescription></DialogHeader><label className="form-stack">Nội dung nhận xét<textarea rows={5} value={noteDraft?.value ?? ""} onChange={(event) => setNoteDraft((current) => current ? { ...current, value: event.target.value } : current)} placeholder="Ghi nhận tiến bộ, điểm cần hỗ trợ hoặc minh chứng quan sát được..." /></label><DialogFooter><Button variant="ghost" onClick={() => setNoteDraft(null)}>Hủy</Button><Button onClick={saveNote}><Save /> Lưu nhận xét</Button></DialogFooter></DialogContent></Dialog>
 
     {/* Các modal công cụ trợ giảng trên lớp */}
-    <LuckyWheelModal
-      open={wheelOpen}
-      onClose={() => setWheelOpen(false)}
-      students={students}
-      className={classroom.name}
-      onRewardStudent={(studentId, type, points, msg) => {
-        const st = students.find((s) => s.id === studentId);
-        if (st) {
-          if (type === "correct") reward(st, "correct", points, msg);
-          else if (type === "praise") reward(st, "praise", points, msg);
-          else reward(st, "activity", points, msg);
-        }
-      }}
-    />
-    <ClassroomTimerModal
-      open={timerOpen}
-      onClose={() => setTimerOpen(false)}
-      className={classroom.name}
-    />
-    <HonorBoardModal
-      open={honorOpen}
-      onClose={() => setHonorOpen(false)}
-      students={students}
-      className={classroom.name}
-      subject={data.subject}
-    />
+    {wheelOpen && (
+      <LuckyWheelModal
+        open={wheelOpen}
+        onClose={() => setWheelOpen(false)}
+        students={students}
+        className={classroom.name}
+        onRewardStudent={(studentId, type, points, msg) => {
+          const st = students.find((s) => s.id === studentId);
+          if (st) {
+            if (type === "correct") reward(st, "correct", points, msg);
+            else if (type === "praise") reward(st, "praise", points, msg);
+            else reward(st, "activity", points, msg);
+          }
+        }}
+      />
+    )}
+    {timerOpen && (
+      <ClassroomTimerModal
+        open={timerOpen}
+        onClose={() => setTimerOpen(false)}
+        className={classroom.name}
+      />
+    )}
+    {honorOpen && (
+      <HonorBoardModal
+        open={honorOpen}
+        onClose={() => setHonorOpen(false)}
+        students={students}
+        className={classroom.name}
+        subject={data.subject}
+      />
+    )}
   </div>;
 }
 
